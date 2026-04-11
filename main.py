@@ -1,4 +1,5 @@
 import os
+import traceback
 from datetime import datetime
 from sqlalchemy import func
 
@@ -12,6 +13,8 @@ from scoring_engine import (
 )
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.requests import Request
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from database import SessionLocal, engine, Base
@@ -78,6 +81,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ── Global exception handler so CORS headers are included on 500 errors ──
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "error": str(exc)},
+    )
 
 # Dependency
 def get_db():
@@ -149,70 +162,79 @@ def get_otp(company_id: str, db: Session = Depends(get_db)):
 # ---------- GUNA SCORE ----------
 @app.get("/contractor/{company_id}/guna_score")
 def get_guna_score(company_id: str, db: Session = Depends(get_db)):
+    try:
+        master = db.query(models.ContractorMaster).filter_by(companyid=company_id).first()
+        complaints = db.query(models.ContractorComplaints).filter_by(companyid=company_id).first()
+        delay = db.query(models.DelayProjects).filter_by(companyid=company_id).first()
+        financial = db.query(models.Financials).filter_by(companyid=company_id).first()
+        cost = db.query(models.CostOverrun).filter_by(companyid=company_id).first()
+        otp = db.query(models.OTPFrequency).filter_by(companyid=company_id).first()
 
-    master = db.query(models.ContractorMaster).filter_by(companyid=company_id).first()
-    complaints = db.query(models.ContractorComplaints).filter_by(companyid=company_id).first()
-    delay = db.query(models.DelayProjects).filter_by(companyid=company_id).first()
-    financial = db.query(models.Financials).filter_by(companyid=company_id).first()
-    cost = db.query(models.CostOverrun).filter_by(companyid=company_id).first()
-    otp = db.query(models.OTPFrequency).filter_by(companyid=company_id).first()
+        if not master:
+            return {"GUNA_Score": "NEW", "error": "Contractor not found"}
 
-    if not master or master.projectscompleted in (None, 0, 1):
-        return {"GUNA_Score": "NEW"}
+        if master.projectscompleted in (None, 0, 1):
+            return {"GUNA_Score": "NEW"}
 
-    # Missing satellite rows (common after partial seed / Supabase) — use empty stubs so
-    # scoring helpers do not raise; formulas unchanged.
-    if complaints is None:
-        complaints = models.ContractorComplaints()
-    if delay is None:
-        delay = models.DelayProjects()
-    if financial is None:
-        financial = models.Financials(
-            companyid=company_id,
-            gstin=master.gstin,
-            projectscompleted=master.projectscompleted,
+        # Missing satellite rows (common after partial seed / Supabase) — use empty stubs so
+        # scoring helpers do not raise; formulas unchanged.
+        if complaints is None:
+            complaints = models.ContractorComplaints()
+        if delay is None:
+            delay = models.DelayProjects()
+        if financial is None:
+            financial = models.Financials(
+                companyid=company_id,
+                gstin=master.gstin,
+                projectscompleted=master.projectscompleted,
+            )
+        if cost is None:
+            cost = models.CostOverrun()
+        if otp is None:
+            pc = master.projectscompleted or 0
+            otp = models.OTPFrequency(
+                companyid=company_id,
+                gstin=master.gstin,
+                projectscompleted=pc,
+                p1_ontime=0,
+                p2_ontime=0,
+                p3_ontime=0,
+                p4_ontime=0,
+                p5_ontime=0,
+            )
+
+        grv = calculate_grv(complaints)
+        fin = calculate_fin(financial)
+
+        if fin == "NEW":
+            return {"GUNA_Score": "NEW"}
+
+        otp_score = calculate_otp(otp)
+        dly = calculate_dly(delay)
+        cov = calculate_cov(cost)
+
+        guna_score = fin + otp_score + dly + cov + grv
+        normalized_score = (guna_score + 100) / 2
+        confidence = calculate_confidence(master.projectscompleted, financial)
+
+        return {
+            "CompanyID": company_id,
+            "FIN": round(fin, 2),
+            "OTP": round(otp_score, 2),
+            "DLY": round(dly, 2),
+            "COV": round(cov, 2),
+            "GRV": round(grv, 2),
+            "GUNA_Score": round(guna_score, 2),
+            "Normalized_GUNA_Score": round(normalized_score, 2),
+            "Confidence": confidence,
+            "display_metrics": build_display_metrics(fin, otp_score, dly, cov, grv, confidence)
+        }
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"GUNA_Score": "ERROR", "error": f"Score computation failed: {str(e)}"},
         )
-    if cost is None:
-        cost = models.CostOverrun()
-    if otp is None:
-        pc = master.projectscompleted or 0
-        otp = models.OTPFrequency(
-            companyid=company_id,
-            gstin=master.gstin,
-            projectscompleted=pc,
-            p1_ontime=0,
-            p2_ontime=0,
-            p3_ontime=0,
-            p4_ontime=0,
-            p5_ontime=0,
-        )
-
-    grv = calculate_grv(complaints)
-    fin = calculate_fin(financial)
-
-    if fin == "NEW":
-        return {"GUNA_Score": "NEW"}
-
-    otp_score = calculate_otp(otp)
-    dly = calculate_dly(delay)
-    cov = calculate_cov(cost)
-
-    guna_score = fin + otp_score + dly + cov + grv
-    normalized_score = (guna_score + 100) / 2
-    confidence = calculate_confidence(master.projectscompleted, financial)
-
-    return {
-        "CompanyID": company_id,
-        "FIN": round(fin, 2),
-        "OTP": round(otp_score, 2),
-        "DLY": round(dly, 2),
-        "COV": round(cov, 2),
-        "GRV": round(grv, 2),
-        "GUNA_Score": round(guna_score, 2),
-        "Normalized_GUNA_Score": round(normalized_score, 2),
-        "Confidence": confidence,
-        "display_metrics": build_display_metrics(fin, otp_score, dly, cov, grv, confidence)
-    }
 
 # ---------- CONTRACTOR SEARCH BY GSTIN ----------
 @app.get("/contractor/by-gstin/{gstin}")
@@ -454,137 +476,147 @@ import statistics
 
 @app.get("/tender/{tender_id}/final_table")
 def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
+    try:
+        tender = db.query(models.Tender).filter_by(tender_id=tender_id).first()
+        if not tender:
+            return {"error": "Tender not found"}
 
-    tender = db.query(models.Tender).filter_by(tender_id=tender_id).first()
-    if not tender:
-        return {"error": "Tender not found"}
+        bidders = db.query(models.TenderBidder)\
+                    .filter_by(tender_id=tender_id)\
+                    .all()
 
-    bidders = db.query(models.TenderBidder)\
-                .filter_by(tender_id=tender_id)\
-                .all()
+        if len(bidders) == 0:
+            return {"error": "No bidders"}
 
-    if len(bidders) == 0:
-        return {"error": "No bidders"}
+        contractors_data = []
 
-    contractors_data = []
+        # ---- Collect Aggregate Scores ----
+        for b in bidders:
 
-    # ---- Collect Aggregate Scores ----
-    for b in bidders:
+            base = get_guna_score(b.companyid, db)
 
-        base = get_guna_score(b.companyid, db)
+            # Handle JSONResponse returned by error-catching get_guna_score
+            if hasattr(base, 'body'):
+                continue
 
-        if base.get("GUNA_Score") == "NEW" or "Normalized_GUNA_Score" not in base:
-            continue
+            if base.get("GUNA_Score") == "NEW" or "Normalized_GUNA_Score" not in base:
+                continue
 
-        tech_score = base["Normalized_GUNA_Score"]
+            tech_score = base["Normalized_GUNA_Score"]
 
-        contractor = db.query(models.ContractorMaster)\
-                       .filter_by(companyid=b.companyid)\
-                       .first()
+            contractor = db.query(models.ContractorMaster)\
+                           .filter_by(companyid=b.companyid)\
+                           .first()
 
-        if not contractor:
-            continue
+            if not contractor:
+                continue
 
-        # ---- State Bonus ----
-        gstin = contractor.gstin
-        if gstin and len(gstin) >= 2 and gstin[:2] == tender.state_code:
-            tech_score += 1
+            # ---- State Bonus ----
+            gstin = contractor.gstin
+            if gstin and len(gstin) >= 2 and gstin[:2] == tender.state_code:
+                tech_score += 1
 
-        contractors_data.append({
-            "companyid": b.companyid,
-            "gstin": contractor.gstin,
-            "score": tech_score,
-            "confidence": base["Confidence"],
-            "bid": b.bid_value,
-            "display_metrics": base.get("display_metrics")
-        })
+            contractors_data.append({
+                "companyid": b.companyid,
+                "gstin": contractor.gstin,
+                "score": tech_score,
+                "confidence": base["Confidence"],
+                "bid": b.bid_value,
+                "display_metrics": base.get("display_metrics")
+            })
 
-    # ---- Handle NEW case ----
-    known_scores = [c["score"] for c in contractors_data]
+        # ---- Handle NEW case ----
+        known_scores = [c["score"] for c in contractors_data]
 
-    if len(known_scores) == 0:
-        return {"error": "All contractors NEW"}
+        if len(known_scores) == 0:
+            return {"error": "All contractors NEW — cannot compute rankings"}
 
-    median_score = statistics.median(known_scores)
+        median_score = statistics.median(known_scores)
 
-    for c in contractors_data:
-        if c["score"] == "NEW":
-            c["score"] = median_score
+        for c in contractors_data:
+            if c["score"] == "NEW":
+                c["score"] = median_score
 
-    max_score = max(c["score"] for c in contractors_data)
-    min_score = min(c["score"] for c in contractors_data)
-    min_bid = min(c["bid"] for c in contractors_data)
+        max_score = max(c["score"] for c in contractors_data)
+        min_score = min(c["score"] for c in contractors_data)
+        min_bid = min(c["bid"] for c in contractors_data)
 
-    ws = 0.6
-    wb = 0.4
+        ws = 0.6
+        wb = 0.4
 
-    # ---- Base Score ----
-    for c in contractors_data:
-        score_norm = c["score"] / 100
-        bid_norm = (min_bid / c["bid"]) ** 2
+        # ---- Base Score ----
+        for c in contractors_data:
+            score_norm = c["score"] / 100
+            bid_norm = (min_bid / c["bid"]) ** 2 if c["bid"] > 0 else 0
 
-        base_score = ws * score_norm + wb * bid_norm
+            base_score = ws * score_norm + wb * bid_norm
 
-        c["base_score"] = base_score
+            c["base_score"] = base_score
 
-    # ---- Cost Per Point ----
-    cost_per_point_list = []
+        # ---- Cost Per Point ----
+        cost_per_point_list = []
 
-    for c in contractors_data:
-        score_diff = c["score"] - min_score
-        bid_diff = c["bid"] - min_bid
+        for c in contractors_data:
+            score_diff = c["score"] - min_score
+            bid_diff = c["bid"] - min_bid
 
-        if score_diff > 0:
-            cpp = bid_diff / score_diff
-            c["cost_per_point"] = cpp
-            cost_per_point_list.append(cpp)
-        else:
-            c["cost_per_point"] = 0
+            if score_diff > 0:
+                cpp = bid_diff / score_diff
+                c["cost_per_point"] = cpp
+                cost_per_point_list.append(cpp)
+            else:
+                c["cost_per_point"] = 0
 
-    avg_cpp = sum(cost_per_point_list) / len(cost_per_point_list) if cost_per_point_list else 0
-    threshold_multiplier = 1.5
-    max_allowed_cpp = avg_cpp * threshold_multiplier
+        avg_cpp = sum(cost_per_point_list) / len(cost_per_point_list) if cost_per_point_list else 0
+        threshold_multiplier = 1.5
+        max_allowed_cpp = avg_cpp * threshold_multiplier
 
-    # ---- Final Score ----
-    for c in contractors_data:
-        penalty_factor = 1.0
+        # ---- Final Score ----
+        for c in contractors_data:
+            penalty_factor = 1.0
 
-        if c["cost_per_point"] > max_allowed_cpp and max_allowed_cpp != 0:
-            excess_ratio = c["cost_per_point"] / max_allowed_cpp
-            penalty_factor = 1 / excess_ratio
+            if c["cost_per_point"] > max_allowed_cpp and max_allowed_cpp != 0:
+                excess_ratio = c["cost_per_point"] / max_allowed_cpp
+                penalty_factor = 1 / excess_ratio
 
-        final_score = c["base_score"] * penalty_factor
+            final_score = c["base_score"] * penalty_factor
 
-        # Multiply by 100 (as requested)
-        c["final_score"] = final_score * 100
+            # Multiply by 100 (as requested)
+            c["final_score"] = final_score * 100
 
-    # ---- Sort Descending ----
-    ranked = sorted(contractors_data, key=lambda x: x["final_score"], reverse=True)
+        # ---- Sort Descending ----
+        ranked = sorted(contractors_data, key=lambda x: x["final_score"], reverse=True)
 
-    for i, r in enumerate(ranked, start=1):
-        r["rank"] = i
+        for i, r in enumerate(ranked, start=1):
+            r["rank"] = i
 
-    # ---- Map keys to what the React frontend expects ----
-    results = []
-    for r in ranked:
-        results.append({
-            "rank": r["rank"],
-            "companyid": r["companyid"],
-            "gstin": r["gstin"],
-            "norm_guna_score": round(r["score"], 2),
-            "bid": r["bid"],
-            "quality_pct": round(r.get("base_score", 0) * 100, 1),
-            "value_pct": round(((min_bid / r["bid"]) ** 2) * 100, 1) if r["bid"] > 0 else 0,
-            "confidence": r["confidence"],
-            "risk_adj_score": round(r["final_score"], 2),
-            "display_metrics": r.get("display_metrics"),
-        })
+        # ---- Map keys to what the React frontend expects ----
+        results = []
+        for r in ranked:
+            results.append({
+                "rank": r["rank"],
+                "companyid": r["companyid"],
+                "gstin": r["gstin"],
+                "norm_guna_score": round(r["score"], 2),
+                "bid": r["bid"],
+                "quality_pct": round(r.get("base_score", 0) * 100, 1),
+                "value_pct": round(((min_bid / r["bid"]) ** 2) * 100, 1) if r["bid"] > 0 else 0,
+                "confidence": r["confidence"],
+                "risk_adj_score": round(r["final_score"], 2),
+                "display_metrics": r.get("display_metrics"),
+            })
 
-    return {
-        "TenderID": tender_id,
-        "Total_Bidders": len(results),
-        "Results": results
-    }
+        return {
+            "TenderID": tender_id,
+            "Total_Bidders": len(results),
+            "Results": results
+        }
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Final table computation failed: {str(e)}"},
+        )
 
 
 # ═══════════════════════════════════════════

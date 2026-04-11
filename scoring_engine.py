@@ -48,11 +48,14 @@ def calculate_grv(complaints_row):
 def calculate_fin(financial_row):
 
     projects_completed = financial_row.projectscompleted
+    if not projects_completed or projects_completed <= 0:
+        return "NEW"
+
     roe_values = []
 
     for year in range(2020, 2025):
-        pat = getattr(financial_row, f"pat_{year}")
-        nw = getattr(financial_row, f"networth_{year}")
+        pat = getattr(financial_row, f"pat_{year}", None)
+        nw = getattr(financial_row, f"networth_{year}", None)
 
         if pat is not None and nw is not None and nw != 0:
             roe = (pat / nw) * 100
@@ -74,15 +77,15 @@ def calculate_otp(otp_row):
 
     projects_completed = otp_row.projectscompleted
 
-    if projects_completed == 0:
+    if not projects_completed or projects_completed <= 0:
         return 0
 
     on_time_count = (
-        otp_row.p1_ontime +
-        otp_row.p2_ontime +
-        otp_row.p3_ontime +
-        otp_row.p4_ontime +
-        otp_row.p5_ontime
+        (otp_row.p1_ontime or 0) +
+        (otp_row.p2_ontime or 0) +
+        (otp_row.p3_ontime or 0) +
+        (otp_row.p4_ontime or 0) +
+        (otp_row.p5_ontime or 0)
     )
 
     score = (on_time_count / projects_completed) * 48
@@ -95,9 +98,9 @@ def calculate_dly(delay_row):
     max_delay = 0
 
     for i in range(1, 6):
-        est = getattr(delay_row, f"p{i}_estimateddays")
-        gov = getattr(delay_row, f"p{i}_govtconsenteddelaydays")
-        actual = getattr(delay_row, f"p{i}_actualdays")
+        est = getattr(delay_row, f"p{i}_estimateddays", None)
+        gov = getattr(delay_row, f"p{i}_govtconsenteddelaydays", None)
+        actual = getattr(delay_row, f"p{i}_actualdays", None)
 
         # Skip if any value missing
         if est is None or gov is None or actual is None:
@@ -123,9 +126,9 @@ def calculate_cov(cost_row):
     max_cov = 0
 
     for i in range(1, 6):
-        est = getattr(cost_row, f"p{i}_estimatedcost_cr")
-        gov = getattr(cost_row, f"p{i}_govtconsentedextracost_cr")
-        actual = getattr(cost_row, f"p{i}_actualcost_cr")
+        est = getattr(cost_row, f"p{i}_estimatedcost_cr", None)
+        gov = getattr(cost_row, f"p{i}_govtconsentedextracost_cr", None)
+        actual = getattr(cost_row, f"p{i}_actualcost_cr", None)
 
         # Skip if any value missing
         if est is None or gov is None or actual is None:
@@ -145,12 +148,15 @@ def calculate_cov(cost_row):
     return -max(max_cov, 0)
 def calculate_confidence(projects_completed, financial_row):
 
+    if projects_completed is None:
+        projects_completed = 0
+
     # Count financial years available (same logic as ETL)
     financial_years = 0
 
     for year in range(2020, 2025):
-        pat = getattr(financial_row, f"pat_{year}")
-        nw = getattr(financial_row, f"networth_{year}")
+        pat = getattr(financial_row, f"pat_{year}", None)
+        nw = getattr(financial_row, f"networth_{year}", None)
 
         if pat is not None and nw is not None:
             financial_years += 1
