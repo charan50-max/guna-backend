@@ -4,7 +4,7 @@ from sqlalchemy.orm import sessionmaker, declarative_base
 
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
-    "postgresql://postgres.deulcvnfoafrxjuqiqpn:PASSWORD@aws-1-ap-northeast-1.pooler.supabase.com:6543/postgres?sslmode=require"
+    "postgresql://postgres.deulcvnfoafrxjuqiqpn:Navimumbai%40400709@aws-1-ap-northeast-1.pooler.supabase.com:6543/postgres?sslmode=require"
 )
 
 # Render/Supabase sometimes provide "postgres://" which SQLAlchemy 1.4+ rejects
