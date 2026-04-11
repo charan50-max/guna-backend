@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from sqlalchemy import func
 
@@ -56,11 +57,24 @@ def build_display_metrics(fin, otp_score, dly, cov, grv, confidence):
 
 app = FastAPI()
 
-# ── CORS — allow the React dev-server and any localhost origin ──
+# ── CORS: explicit production origins + dev. Wildcard "*" is not valid with
+#    allow_credentials=True in browsers; fetch here does not need cookies.
+def _cors_origins():
+    raw = os.environ.get("CORS_ORIGINS", "").strip()
+    if raw:
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://guna-portal.vercel.app",
+    ]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins(),
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -143,8 +157,35 @@ def get_guna_score(company_id: str, db: Session = Depends(get_db)):
     cost = db.query(models.CostOverrun).filter_by(companyid=company_id).first()
     otp = db.query(models.OTPFrequency).filter_by(companyid=company_id).first()
 
-    if not master or master.projectscompleted in [0, 1]:
+    if not master or master.projectscompleted in (None, 0, 1):
         return {"GUNA_Score": "NEW"}
+
+    # Missing satellite rows (common after partial seed / Supabase) — use empty stubs so
+    # scoring helpers do not raise; formulas unchanged.
+    if complaints is None:
+        complaints = models.ContractorComplaints()
+    if delay is None:
+        delay = models.DelayProjects()
+    if financial is None:
+        financial = models.Financials(
+            companyid=company_id,
+            gstin=master.gstin,
+            projectscompleted=master.projectscompleted,
+        )
+    if cost is None:
+        cost = models.CostOverrun()
+    if otp is None:
+        pc = master.projectscompleted or 0
+        otp = models.OTPFrequency(
+            companyid=company_id,
+            gstin=master.gstin,
+            projectscompleted=pc,
+            p1_ontime=0,
+            p2_ontime=0,
+            p3_ontime=0,
+            p4_ontime=0,
+            p5_ontime=0,
+        )
 
     grv = calculate_grv(complaints)
     fin = calculate_fin(financial)
@@ -348,17 +389,18 @@ def evaluate_contractor_for_tender(tender_id: str, company_id: str, db: Session 
     # Get base guna score
     base = get_guna_score(company_id, db)
 
-    if "Raw_GUNA_Score" not in base:
+    if "Normalized_GUNA_Score" not in base:
         return base
 
     raw_score = base["Normalized_GUNA_Score"]
 
-    contractor_state = contractor.gstin[:2]
-    tender_state = tender.state_code
+    cg = contractor.gstin or ""
+    contractor_state = cg[:2] if len(cg) >= 2 else ""
+    tender_state = tender.state_code or ""
 
     bonus_applied = False
 
-    if contractor_state == tender_state:
+    if contractor_state and contractor_state == tender_state:
         raw_score += 2
         bonus_applied = True
 
@@ -431,7 +473,7 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
 
         base = get_guna_score(b.companyid, db)
 
-        if "GUNA_Score" not in base:
+        if base.get("GUNA_Score") == "NEW" or "Normalized_GUNA_Score" not in base:
             continue
 
         tech_score = base["Normalized_GUNA_Score"]
@@ -440,8 +482,12 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
                        .filter_by(companyid=b.companyid)\
                        .first()
 
+        if not contractor:
+            continue
+
         # ---- State Bonus ----
-        if contractor.gstin[:2] == tender.state_code:
+        gstin = contractor.gstin
+        if gstin and len(gstin) >= 2 and gstin[:2] == tender.state_code:
             tech_score += 1
 
         contractors_data.append({
