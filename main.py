@@ -545,7 +545,7 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
         #
         #  q_norm  = GUNA score / 100                    (0 → 1)
         #  v_norm  = lowest_bid / this_bid               (0 → 1)
-        #  q_adj   = q_norm × (0.80 + 0.20 × confidence) (reward data depth)
+        #  q_adj   = q_norm × (0.70 + 0.30 × confidence) (reward verified data)
         #
         #  final   = (q_adj ^ 0.5) × (v_norm ^ 0.5) × 100
         #
@@ -565,9 +565,10 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
             # ── Value dimension (linear — no artificial squaring) ──
             v_norm = max(min_bid / c["bid"], FLOOR) if c["bid"] > 0 else FLOOR
 
-            # ── Confidence adjustment: full confidence keeps 100% of quality;
-            #    low confidence (0.25) retains 85 % — a mild but fair penalty ──
-            q_adj = min(q_norm * (0.80 + 0.20 * c["confidence"]), 1.0)
+            # ── Confidence adjustment: full confidence keeps 100 % of quality;
+            #    low confidence (0.25) retains 77.5 % — verified data deserves
+            #    more trust, so incomplete records face a meaningful discount ──
+            q_adj = min(q_norm * (0.70 + 0.30 * c["confidence"]), 1.0)
 
             # ── Geometric mean ──
             combined = (q_adj ** W_QUALITY) * (v_norm ** W_VALUE)
