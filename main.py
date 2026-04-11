@@ -537,52 +537,44 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
             if c["score"] == "NEW":
                 c["score"] = median_score
 
-        max_score = max(c["score"] for c in contractors_data)
-        min_score = min(c["score"] for c in contractors_data)
         min_bid = min(c["bid"] for c in contractors_data)
 
-        ws = 0.6
-        wb = 0.4
+        # ══════════════════════════════════════════════════════════
+        #  GEOMETRIC-MEAN RANKING  (optimal quality ↔ bid balance)
+        # ══════════════════════════════════════════════════════════
+        #
+        #  q_norm  = GUNA score / 100                    (0 → 1)
+        #  v_norm  = lowest_bid / this_bid               (0 → 1)
+        #  q_adj   = q_norm × (0.80 + 0.20 × confidence) (reward data depth)
+        #
+        #  final   = (q_adj ^ 0.5) × (v_norm ^ 0.5) × 100
+        #
+        #  The geometric mean ensures BOTH quality AND affordability
+        #  must be strong — a very cheap but poor-quality bid cannot
+        #  win, nor can a high-quality but very expensive one.
+        # ══════════════════════════════════════════════════════════
 
-        # ---- Base Score ----
+        FLOOR = 0.05          # prevent zeros from collapsing the product
+        W_QUALITY = 0.5       # equal weight = true balance
+        W_VALUE   = 0.5
+
         for c in contractors_data:
-            score_norm = c["score"] / 100
-            bid_norm = (min_bid / c["bid"]) ** 2 if c["bid"] > 0 else 0
+            # ── Quality dimension ──
+            q_norm = max(c["score"] / 100, FLOOR)
 
-            base_score = ws * score_norm + wb * bid_norm
+            # ── Value dimension (linear — no artificial squaring) ──
+            v_norm = max(min_bid / c["bid"], FLOOR) if c["bid"] > 0 else FLOOR
 
-            c["base_score"] = base_score
+            # ── Confidence adjustment: full confidence keeps 100% of quality;
+            #    low confidence (0.25) retains 85 % — a mild but fair penalty ──
+            q_adj = min(q_norm * (0.80 + 0.20 * c["confidence"]), 1.0)
 
-        # ---- Cost Per Point ----
-        cost_per_point_list = []
+            # ── Geometric mean ──
+            combined = (q_adj ** W_QUALITY) * (v_norm ** W_VALUE)
 
-        for c in contractors_data:
-            score_diff = c["score"] - min_score
-            bid_diff = c["bid"] - min_bid
-
-            if score_diff > 0:
-                cpp = bid_diff / score_diff
-                c["cost_per_point"] = cpp
-                cost_per_point_list.append(cpp)
-            else:
-                c["cost_per_point"] = 0
-
-        avg_cpp = sum(cost_per_point_list) / len(cost_per_point_list) if cost_per_point_list else 0
-        threshold_multiplier = 1.5
-        max_allowed_cpp = avg_cpp * threshold_multiplier
-
-        # ---- Final Score ----
-        for c in contractors_data:
-            penalty_factor = 1.0
-
-            if c["cost_per_point"] > max_allowed_cpp and max_allowed_cpp != 0:
-                excess_ratio = c["cost_per_point"] / max_allowed_cpp
-                penalty_factor = 1 / excess_ratio
-
-            final_score = c["base_score"] * penalty_factor
-
-            # Multiply by 100 (as requested)
-            c["final_score"] = final_score * 100
+            c["quality_pct"] = round(q_adj * 100, 1)
+            c["value_pct"]   = round(v_norm * 100, 1)
+            c["final_score"] = round(combined * 100, 2)
 
         # ---- Sort Descending ----
         ranked = sorted(contractors_data, key=lambda x: x["final_score"], reverse=True)
@@ -599,10 +591,10 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
                 "gstin": r["gstin"],
                 "norm_guna_score": round(r["score"], 2),
                 "bid": r["bid"],
-                "quality_pct": round(r.get("base_score", 0) * 100, 1),
-                "value_pct": round(((min_bid / r["bid"]) ** 2) * 100, 1) if r["bid"] > 0 else 0,
+                "quality_pct": r["quality_pct"],
+                "value_pct": r["value_pct"],
                 "confidence": r["confidence"],
-                "risk_adj_score": round(r["final_score"], 2),
+                "risk_adj_score": r["final_score"],
                 "display_metrics": r.get("display_metrics"),
             })
 
