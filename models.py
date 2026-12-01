@@ -117,6 +117,13 @@ class Official(Base):
     state_code = Column(String)
 
 
+class State(Base):
+    __tablename__ = "states"
+
+    state_no = Column(Integer, primary_key=True)
+    state_name = Column(String)
+
+
 class Tender(Base):
     __tablename__ = "tenders"
 

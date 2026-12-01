@@ -113,6 +113,15 @@ def stats_summary(db: Session = Depends(get_db)):
     }
 
 
+@app.get("/states")
+def list_states(db: Session = Depends(get_db)):
+    rows = db.query(models.State).order_by(models.State.state_no).all()
+    return [
+        {"state_no": str(s.state_no), "state_name": s.state_name}
+        for s in rows
+    ]
+
+
 # ═══════════════════════════════════════════
 #  CONTRACTOR ENDPOINTS
 # ═══════════════════════════════════════════
