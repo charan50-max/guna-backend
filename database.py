@@ -7,9 +7,12 @@ DATABASE_URL = os.environ.get(
     "postgresql://postgres.deulcvnfoafrxjuqiqpn:Navimumbai%40400709@aws-1-ap-northeast-1.pooler.supabase.com:6543/postgres?sslmode=require"
 )
 
-# Render/Supabase sometimes provide "postgres://" which SQLAlchemy 1.4+ rejects
+# Render/Supabase sometimes provide "postgres://" or "postgresql://"; SQLAlchemy 2.1+
+# defaults "postgresql://" to psycopg (v3), whereas requirements.txt uses psycopg2-binary.
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
 
 # Supabase uses a connection pooler (port 6543). Keep pool small to avoid
 # exceeding the pooler's connection limit on the free tier.
