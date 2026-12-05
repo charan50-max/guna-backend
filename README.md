@@ -38,6 +38,39 @@ flowchart LR
 
 ---
 
+## Tender ID Design, GSTIN Role & Local Contractor Preference
+
+### 1. How Tender IDs Are Designed (`generate_tender_id`)
+Every tender ID is a deterministic **10-digit identifier** generated from the issuing official's `state_code`, the current year, and a zero-padded 4-digit sequence per state and year:
+
+```mermaid
+flowchart LR
+    T["Tender ID: 1920260001"] --> S["19 — State Code (Maharashtra)"]
+    T --> Y["2026 — Publication Year"]
+    T --> Q["0001 — Per-State Yearly Sequence"]
+```
+
+### 2. Role of GSTIN IDs
+A contractor's **GSTIN** serves three core functions across GUNA:
+1. **Jurisdiction Identification**: The first 2 digits (`gstin[:2]`) identify the contractor's registered home state (e.g., `19` = Maharashtra, `20` = Karnataka, `21` = Gujarat, `22` = Goa).
+2. **Public Verification**: Enables anyone to verify a contractor's projects and complaint history via `GET /contractor/by-gstin/{gstin}`.
+3. **Workspace Authentication**: Paired with `companyid` to verify contractor identity on the frontend.
+
+### 3. How Local Contractors Are Favoured
+To encourage regional participation without compromising merit or affordability, GUNA applies a **State Bonus** when a bidder's home state matches the tender's state:
+
+```mermaid
+flowchart TD
+    A["Compare gstin[:2] vs tender.state_code"] --> B{Match?}
+    B -- Yes (Local Contractor) --> C["Apply State Bonus (+1 in final_table, +2 in single evaluate)"]
+    B -- No (Out-of-State) --> D["No Bonus (+0)"]
+    C & D --> E["Proceed to Confidence & Geometric-Mean Ranking"]
+```
+
+This keeps the advantage restrained—a local contractor with a strong track record gains a slight edge over an identical out-of-state bidder, while poor quality or uncompetitive pricing still cannot win.
+
+---
+
 ## Database Schema (PostgreSQL / Supabase)
 
 ```mermaid
