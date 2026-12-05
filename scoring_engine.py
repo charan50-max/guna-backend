@@ -23,9 +23,22 @@ def calculate_grv(complaints_row):
         complaints_row.complaint_6,
     ]
 
+    severe_keywords = (
+        "death",
+        "fraud",
+        "corruption",
+        "tampering",
+        "mafia",
+        "convicted",
+    )
+
     for text in complaint_fields:
         if text:
-            prediction = classifier.predict([text])[0]
+            lowered = text.lower()
+            if any(kw in lowered for kw in severe_keywords):
+                prediction = "Severe"
+            else:
+                prediction = classifier.predict([text])[0]
 
             if prediction == "Severe":
                 severe += 1
@@ -38,7 +51,7 @@ def calculate_grv(complaints_row):
     mild = min(mild, 5)
     low = min(low, 5)
 
-    score = (severe * 7.5) + (mild * 2) + (low * 0.5)
+    score = (severe * 15.0) + (mild * 5.0) + (low * 1.0)
     score = min(score, 50)
 
     return -score
