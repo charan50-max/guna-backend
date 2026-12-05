@@ -541,6 +541,7 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
             return {"error": "All contractors NEW — cannot compute rankings"}
 
         # ---- Outlier Filtering (Abnormally Low GUNA Score / Abnormally High Bid) ----
+        filtered_contractors = []
         if len(contractors_data) >= 2:
             eligible_contractors = []
             for idx, c in enumerate(contractors_data):
@@ -551,11 +552,28 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
                 too_low_guna = (rest_avg_score - c["score"]) > 5.0
                 too_high_bid = rest_avg_bid > 0 and (c["bid"] - rest_avg_bid) > (0.15 * rest_avg_bid)
 
-                if not too_low_guna and not too_high_bid:
+                if too_low_guna or too_high_bid:
+                    reasons = []
+                    if too_low_guna:
+                        reasons.append("Abnormally low GUNA score")
+                    if too_high_bid:
+                        reasons.append("Abnormally high bid")
+                    c["filtered"] = True
+                    c["filter_reason"] = " & ".join(reasons)
+                    filtered_contractors.append(c)
+                else:
+                    c["filtered"] = False
+                    c["filter_reason"] = None
                     eligible_contractors.append(c)
 
             if len(eligible_contractors) > 0:
                 contractors_data = eligible_contractors
+            else:
+                # If all would be filtered, keep all as eligible so table is never empty
+                for c in contractors_data:
+                    c["filtered"] = False
+                    c["filter_reason"] = None
+                filtered_contractors = []
 
         median_score = statistics.median([c["score"] for c in contractors_data])
 
@@ -623,6 +641,24 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
                 "confidence": r["confidence"],
                 "risk_adj_score": r["final_score"],
                 "display_metrics": r.get("display_metrics"),
+                "filtered": False,
+                "filter_reason": None,
+            })
+
+        for f in filtered_contractors:
+            results.append({
+                "rank": None,
+                "companyid": f["companyid"],
+                "gstin": f["gstin"],
+                "norm_guna_score": round(f["score"], 2),
+                "bid": f["bid"],
+                "quality_pct": 0.0,
+                "value_pct": 0.0,
+                "confidence": f["confidence"],
+                "risk_adj_score": 0.0,
+                "display_metrics": f.get("display_metrics"),
+                "filtered": True,
+                "filter_reason": f.get("filter_reason"),
             })
 
         return {
