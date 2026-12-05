@@ -540,7 +540,24 @@ def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
         if len(known_scores) == 0:
             return {"error": "All contractors NEW — cannot compute rankings"}
 
-        median_score = statistics.median(known_scores)
+        # ---- Outlier Filtering (Abnormally Low GUNA Score / Abnormally High Bid) ----
+        if len(contractors_data) >= 2:
+            eligible_contractors = []
+            for idx, c in enumerate(contractors_data):
+                others = [o for j, o in enumerate(contractors_data) if j != idx]
+                rest_avg_score = sum(o["score"] for o in others) / len(others)
+                rest_avg_bid = sum(o["bid"] for o in others) / len(others)
+
+                too_low_guna = (rest_avg_score - c["score"]) > 5.0
+                too_high_bid = rest_avg_bid > 0 and (c["bid"] - rest_avg_bid) > (0.15 * rest_avg_bid)
+
+                if not too_low_guna and not too_high_bid:
+                    eligible_contractors.append(c)
+
+            if len(eligible_contractors) > 0:
+                contractors_data = eligible_contractors
+
+        median_score = statistics.median([c["score"] for c in contractors_data])
 
         for c in contractors_data:
             if c["score"] == "NEW":
