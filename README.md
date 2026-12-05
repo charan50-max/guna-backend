@@ -1,156 +1,144 @@
 # GUNA Backend Core — Algorithmic Tender Evaluation System
 
-**Government Unified Numeric Assessment (GUNA) Engine**
+**Graded Unified Norms for Accreditation (GUNA) Engine**
 
-A high-performance algorithmic backend designed to evaluate government tender bids using multi-dimensional historical performance metrics, financial stability indicators, and natural language processing (NLP) for grievance severity classification.
-
----
-
-## Table of Contents
-
-1. [Executive Summary](#executive-summary)
-2. [Tackling Systemic Issues in Public Procurement](#tackling-systemic-issues-in-public-procurement)
-3. [The GUNA Scoring Architecture](#the-guna-scoring-architecture)
-4. [Mathematical Formulation: The 5 Pillars](#mathematical-formulation-the-5-pillars)
-5. [The Geometric Mean Ranking Algorithm](#the-geometric-mean-ranking-algorithm)
-6. [System Architecture & Tech Stack](#system-architecture--tech-stack)
-7. [API Endpoints](#api-endpoints)
-8. [Setup & Deployment](#setup--deployment)
-9. [Future Research Directions](#future-research-directions)
+A FastAPI + SQLAlchemy + Scikit-Learn backend designed to evaluate government tender bids using multi-dimensional historical performance metrics, financial stability indicators, and NLP-driven grievance severity classification.
 
 ---
 
-## Executive Summary
+## Tech Stack
 
-The GUNA backend serves as the computational brain of a transparent public procurement ecosystem. Diverging from archaic "Lowest Bidder (L1)" paradigms, this system enforces a **data-driven composite evaluation** that synthesizes historical execution records, financial viability, and bid competitiveness into a single, tamper-proof ranking mathematically optimized for fair and utilitarian outcomes.
-
-## Tackling Systemic Issues in Public Procurement
-
-Traditional procurement systems suffer from the **L1 Trap**, where contractors win by underbidding, subsequently recovering costs through intentional delays, compromised material quality, or protracted litigation. The GUNA backend rectifies this through:
-
-1. **Holistic Track-Record Quantification**: Translates disparate historical data (delays, cost overruns, balance sheets) into normalized numerical metrics.
-2. **Algorithmic Accountability**: Hardcoded mathematical bounds prevent subjective human intervention and rent-seeking behavior.
-3. **NLP-Driven Grievance Auditing**: Employs a machine learning classifier to objectively quantify the severity of textual complaints against contractors, ensuring past disputes directly impact future contract eligibility.
-4. **Data Verification Confidence Weighting**: Discounts the "quality" score of contractors with incomplete or unverified historical data, heavily favoring those with proven track records.
+| Layer | Technology | Purpose |
+| :--- | :--- | :--- |
+| **API Framework** | FastAPI + Uvicorn | Asynchronous REST API & OpenAPI docs |
+| **ORM & Database** | SQLAlchemy + PostgreSQL (Supabase) | Relational persistence & connection pooling |
+| **ML / NLP** | Scikit-Learn + Joblib | Pre-trained `complaint_severity_classifier.pkl` for GRV scoring |
+| **Validation** | Pydantic | Request body validation |
 
 ---
 
-## The GUNA Scoring Architecture
+## End-to-End Scoring & Ranking Pipeline
 
-The system evaluates contractors dynamically using a weighted aggregation of five specific dimensions. 
+```mermaid
+flowchart LR
+    A[Contractor Master & Satellite Tables] --> B[5-Pillar Scoring Engine]
+    B --> B1["FIN: 5-Yr RoE (-50 to +50)"]
+    B --> B2["OTP: On-Time % (0 to 48)"]
+    B --> B3["DLY: Max Delay (-24 to 0)"]
+    B --> B4["COV: Max Cost Overrun (-24 to 0)"]
+    B --> B5["GRV: NLP Complaint Severity (-50 to 0)"]
 
-`Raw GUNA Score = FIN + OTP + DLY + COV + GRV`
-
-The raw score is then normalized to a robust `0-100` scale.
-
-### Mathematical Formulation: The 5 Pillars
-
-#### 1. Financial Health (FIN) 
-Calculated using the 5-year Return on Equity (RoE) trend to gauge capital stability.
-* **Formula**: $\frac{1}{N_{proj}} \sum_{t=1}^{5} \left( \frac{Profit\_After\_Tax_t}{Net\_Worth_t} \right) \times 100$
-* **Range**: Clamped between `[-50, +50]`.
-
-#### 2. On-Time Performance (OTP)
-Rewards consistency in delivering projects within originally stipulated timelines.
-* **Formula**: $(\frac{\text{On-Time Projects}}{\text{Total Projects}}) \times 48$
-* **Range**: Clamped between `[0, 48]`.
-
-#### 3. Delay Record (DLY)
-Quantifies schedule slippage by isolating the worst developmental delay among recent projects, penalizing severe historical tardiness.
-* **Calculation**: $\delta = \frac{\text{Actual Days} - (\text{Estimated Days} + \text{Approved Extensions})}{\text{Estimated Days} + \text{Approved Extensions}} \times 100$
-* **Score**: Uses the maximum positive deviation $\delta_{max}$. Maps to a negative penalty constraint.
-* **Range**: Clamped between `[-24, 0]`.
-
-#### 4. Cost Overrun (COV)
-Evaluates financial variance by observing the worst-case budgetary overrun among previous contracts.
-* **Calculation**: $\gamma = \frac{\text{Actual Cost} - (\text{Estimated Base} + \text{Approved Extra})}{\text{Estimated Base} + \text{Approved Extra}} \times 100$
-* **Score**: Uses the maximum positive deviation $\gamma_{max}$.
-* **Range**: Clamped between `[-24, 0]`.
-
-#### 5. Grievance Record (GRV) (ML-Driven)
-Leverages a Pre-trained Scikit-Learn text classifier to categorize textual complaints into `Severe`, `Mild`, and `Low` severities, assigning progressive penalties.
-* **Formula**: $-(N_{severe} \times 7.5 + N_{mild} \times 2.0 + N_{low} \times 0.5)$
-* *(Caps applied to $N$ frequencies to prevent outlier skewing)*
-* **Range**: Clamped between `[-50, 0]`.
+    B1 & B2 & B3 & B4 & B5 --> C["Normalized GUNA Score (0–100)"]
+    C --> D["State Bonus (+1 if GSTIN prefix == tender.state_code)"]
+    D --> E["Confidence Discount: q_adj = q_norm * (0.70 + 0.30 * confidence)"]
+    F[Bid Value] --> G["Value Score: v_norm = min_bid / bid"]
+    E & G --> H["Geometric Mean: sqrt(q_adj * v_norm) * 100"]
+    H --> I[Ranked Final Table]
+```
 
 ---
 
-## The Geometric Mean Ranking Algorithm
+## Database Schema (PostgreSQL / Supabase)
 
-To derive the absolute best candidate for a public tender, GUNA abandons flawed linear weighting which can be exploited by extreme bids. Instead, it utilizes an adjusted **Geometric Mean** to find the optimal Pareto-efficient balance between subjective Quality and objective Value.
+```mermaid
+erDiagram
+    STATES {
+        int state_no PK
+        string state_name
+    }
+    OFFICIALS {
+        int official_id PK
+        string name
+        string department
+        string state_code
+    }
+    TENDERS {
+        string tender_id PK
+        int official_id FK
+        string state_code
+        datetime created_at
+        text description
+    }
+    CONTRACTOR_MASTER {
+        string companyid PK
+        int projectscompleted
+        string gstin
+    }
+    TENDER_BIDDERS {
+        int id PK
+        string tender_id FK
+        string companyid FK
+        float bid_value
+    }
+    GRIEVANCES {
+        int id PK
+        string company_id
+        string tender_id
+        text issue_text
+        string status
+        datetime created_at
+    }
 
-### Confidence Weighting
-Data integrity heavily influences trust. A `confidence` float `[0.25, 1.0]` is derived based on the completeness of project and financial history.
-* **Discounted Quality ($Q_{adj}$)**: $Q_{norm} \times (0.70 + 0.30 \times Confidence)$
-* *This mechanism ensures a contractor with a perfect data history ($1.0$) retains 100% of their quality score, whereas incomplete histories face up to a 22.5% penalty decay.*
+    OFFICIALS ||--o{ TENDERS : issues
+    TENDERS ||--o{ TENDER_BIDDERS : receives
+    CONTRACTOR_MASTER ||--o{ TENDER_BIDDERS : submits
+```
 
-### Final Optimization
-* **Value Profile ($V_{norm}$)**: $\frac{Minimum\_Bid}{Current\_Bid}$
-* **Composite Ranking Formula**:
-  $$\text{Final Score} = \sqrt{Q_{adj}} \times \sqrt{V_{norm}} \times 100$$
-  
-*The geometric product guarantees that a low-bid strategy with terrible quality mathematically converges towards zero, just as a flawless quality rating paired with an exploitative bid will plummet in ranking.*
+*Satellite scoring tables keyed by `companyid`: `financials`, `otp_frequency`, `delay_5projects_detailed`, `cost_overrun`, and `contractor_complaints`.*
 
 ---
 
-## System Architecture & Tech Stack
+## Mathematical Formulation
 
-The backend is built for high concurrency and robust failure isolation.
+### 1. The 5 Pillars
+- **Financial Health (`FIN`)**: Clamped to $[-50, +50]$ using the 5-year Return on Equity ($\text{PAT} / \text{Net Worth}$) trend.
+- **On-Time Performance (`OTP`)**: Clamped to $[0, 48]$ based on the ratio of on-time projects.
+- **Schedule Adherence (`DLY`)**: Clamped to $[-24, 0]$ using the worst-case delay beyond government-consented extensions.
+- **Budget Control (`COV`)**: Clamped to $[-24, 0]$ using the worst-case cost overrun beyond approved extra cost.
+- **Complaint Record (`GRV`)**: Clamped to $[-50, 0]$ using `complaint_severity_classifier.pkl` (`Severe = -7.5`, `Mild = -2.0`, `Low = -0.5`).
 
-* **Core Framework**: FastAPI (Asynchronous, High-throughput API routing).
-* **Language Runtime**: Python 3.11+
-* **Data Persistence**: PostgreSQL (Hosted via Supabase connection pooler).
-* **ORM Layer**: SQLAlchemy 2.0+ (Secure parameterization preventing SQLi).
-* **Machine Learning**: `scikit-learn` & `joblib` (In-memory NLP model deserialization).
-* **Data Validation**: Pydantic V2 (Enforcing stringent I/O schema integrity).
-* **Server Gateway**: Uvicorn (ASGI spec).
+### 2. Geometric-Mean Composite Ranking
+
+$$Q_{\text{adj}} = \min\left(Q_{\text{norm}} \times (0.70 + 0.30 \times \text{Confidence}),\ 1.0\right)$$
+
+$$V_{\text{norm}} = \frac{\text{Minimum Bid}}{\text{Contractor Bid}}$$
+
+$$\text{Final Score} = \sqrt{Q_{\text{adj}}} \times \sqrt{V_{\text{norm}}} \times 100$$
 
 ---
 
 ## API Endpoints
 
-### Analytical / Scoring
-* `GET /contractor/{company_id}/guna_score`: Returns raw and normalized composite GUNA scores + confidence intervals.
-* `GET /tender/{tender_id}/final_table`: Executes the geometric mean ranking algorithm processing all bidders and sorting by ultimate efficiency.
-
-### Resource Management
-* `POST /tender/create/{official_id}`: Issues mathematical identifiers for new tenders.
-* `POST /tender/{tender_id}/bid/{company_id}`: Registers financial proposals.
-* `POST /grievances`: Submits immutable dispute records for system auditing.
-
-*(For a comprehensive list, review the swagger implementation at `/docs` upon local deployment).*
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/stats/summary` | Total contractors, tenders, and bids |
+| `GET` | `/states` | State code to state name mapping from `states` table |
+| `GET` | `/tenders` | List all published tenders |
+| `POST` | `/tender/create/{official_id}` | Create a new tender (`{state_code}{year}{seq}`) |
+| `GET` | `/tender/{tender_id}/bidders` | List bids submitted for a tender |
+| `POST` | `/tender/{tender_id}/bid/{company_id}` | Submit a bid (`bid_value` query param) |
+| `GET` | `/tender/{tender_id}/final_table` | Compute & return ranked GUNA evaluation table |
+| `GET` | `/contractor/by-gstin/{gstin}` | Public contractor profile & complaints by GSTIN |
+| `GET` | `/contractor/{company_id}/master` | Master contractor record |
+| `GET` | `/contractor/{company_id}/guna_score` | 5-pillar GUNA score & `display_metrics` |
+| `GET` | `/contractor/{company_id}/bids` | Bid history for a contractor |
+| `GET` | `/officials` | List registered officials |
+| `POST` | `/official/create` | Register a new official |
+| `POST` | `/api/auth/official` | Official portal sign-in |
+| `GET` / `POST` | `/grievances` | List or file contractor grievances |
+| `PATCH` | `/grievances/{grievance_id}/resolve` | Mark a grievance as `Resolved` |
 
 ---
 
-## Setup & Deployment
+## Local Setup
 
-### Local Development
 ```bash
-# 1. Environment prep
 python -m venv venv
-source venv/bin/activate  # UNIX
-# venv\Scripts\activate   # Windows
+# Windows
+venv\Scripts\activate
+# macOS/Linux
+source venv/bin/activate
 
-# 2. Dependency injection
 pip install -r requirements.txt
-
-# 3. Environmental Binding (.env)
-export DATABASE_URL="postgresql://user:pass@host:port/postgres"
-
-# 4. Invoke ASGI Server
 uvicorn main:app --reload
 ```
-
-### Production Deployment (Render / Docker equivalent)
-The application adheres to twelve-factor app principles and is stateless. 
-* Target: `pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port $PORT`
-* Ensure the `.pkl` classifier file is present in the deployment bundle.
-* Define `CORS_ORIGINS` & `DATABASE_URL` as system environment variables.
-
----
-
-## Future Research Directions
-
-1. **Transformer-Based Grievance Processing**: Upgrading the classical ML classifier to a fine-tuned LLM encoder (e.g., RoBERTa) to isolate semantic nuances in contractor disputes.
-2. **Non-Linear Anomaly Detection**: Implementing Isolation Forests to flag structurally identical bidding cartels and synthetic financial representations dynamically.
-3. **Temporal Penalty Decay**: Introducing half-life decay functions so that older historical infractions penalize the GRV and DLY scores less severely over multi-year operational horizons.
