@@ -128,7 +128,7 @@ erDiagram
 - **On-Time Performance (`OTP`)**: Clamped to $[0, 48]$ based on the ratio of on-time projects.
 - **Schedule Adherence (`DLY`)**: Clamped to $[-24, 0]$ using the worst-case delay beyond government-consented extensions.
 - **Budget Control (`COV`)**: Clamped to $[-24, 0]$ using the worst-case cost overrun beyond approved extra cost.
-- **Complaint Record (`GRV`)**: Clamped to $[-50, 0]$ using `complaint_severity_classifier.pkl` (`Severe = -7.5`, `Mild = -2.0`, `Low = -0.5`).
+- **Complaint Record (`GRV`)**: Clamped to $[-50, 0]$ using a **Critical Keyword Guardrail** (`death`, `fraud`, `corruption`, `tampering`, `mafia`, `convicted` → `Severe`) plus `complaint_severity_classifier.pkl` (`Severe = -15.0`, `Mild = -5.0`, `Low = -1.0`).
 
 ### 2. Geometric-Mean Composite Ranking & Confidence Score Impact
 
@@ -143,6 +143,22 @@ $$Q_{\text{adj}} = \min\left(Q_{\text{norm}} \times (0.70 + 0.30 \times \text{Co
 $$V_{\text{norm}} = \frac{\text{Minimum Bid}}{\text{Contractor Bid}}$$
 
 $$\text{Final Score} = \sqrt{Q_{\text{adj}}} \times \sqrt{V_{\text{norm}}} \times 100$$
+
+### 3. Outlier Filtering & Transparency
+Before ranking, `/tender/{tender_id}/final_table` evaluates each bidder against the rest of the pool (`N ≥ 2`):
+
+```mermaid
+flowchart TD
+    A["All Eligible-History Bidders"] --> B{"rest_avg_score - score > 5.0?"}
+    B -- Yes --> F["Mark Filtered: Abnormally low GUNA score"]
+    B -- No --> C{"bid - rest_avg_bid > 15%?"}
+    C -- Yes --> F2["Mark Filtered: Abnormally high bid"]
+    C -- No --> E["Rank via Geometric Mean (1..K)"]
+    E --> G["Final Table Output"]
+    F & F2 --> H["Append at Bottom (rank: null, filtered: true)"] --> G
+```
+
+Filtered bidders are **never hidden**—they appear at the bottom of the evaluation table with `rank: null` and their `filter_reason` for public auditability.
 
 ---
 
