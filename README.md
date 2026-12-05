@@ -130,9 +130,15 @@ erDiagram
 - **Budget Control (`COV`)**: Clamped to $[-24, 0]$ using the worst-case cost overrun beyond approved extra cost.
 - **Complaint Record (`GRV`)**: Clamped to $[-50, 0]$ using `complaint_severity_classifier.pkl` (`Severe = -7.5`, `Mild = -2.0`, `Low = -0.5`).
 
-### 2. Geometric-Mean Composite Ranking
+### 2. Geometric-Mean Composite Ranking & Confidence Score Impact
+
+- **Standalone GUNA Score**: `Normalized_GUNA_Score` (`0–100`) is **not** discounted by confidence; it reflects pure 5-pillar historical performance.
+- **Tender Evaluation Impact**: During final tender ranking (`/tender/{tender_id}/final_table`), `Confidence` ($\in [0.25, 1.0]$) acts as a **data-trust multiplier** on the quality dimension:
 
 $$Q_{\text{adj}} = \min\left(Q_{\text{norm}} \times (0.70 + 0.30 \times \text{Confidence}),\ 1.0\right)$$
+
+  - **Full Confidence (`1.0` / 100%)**: Retains **100%** of `Q_norm` ($0.70 + 0.30 = 1.00$).
+  - **Minimum Confidence (`0.25` / 25%)**: Retains **77.5%** of `Q_norm` ($0.70 + 0.075 = 0.775$) — a **22.5% quality discount** for incomplete historical records.
 
 $$V_{\text{norm}} = \frac{\text{Minimum Bid}}{\text{Contractor Bid}}$$
 
