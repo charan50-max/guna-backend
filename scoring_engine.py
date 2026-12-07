@@ -1,10 +1,22 @@
 import os
+from functools import lru_cache
 import numpy as np
 import joblib
 
 # Load classifier using an absolute path so it works regardless of CWD
 _HERE = os.path.dirname(os.path.abspath(__file__))
 classifier = joblib.load(os.path.join(_HERE, "complaint_severity_classifier.pkl"))
+
+_SEVERE_KEYWORDS = (
+    "death",
+    "fraud",
+    "corruption",
+    "tampering",
+    "mafia",
+    "convicted",
+)
+
+_SEVERITY_CACHE: dict[str, str] = {}
 
 
 # ---------------- GRV ----------------
@@ -23,29 +35,33 @@ def calculate_grv(complaints_row):
         complaints_row.complaint_6,
     ]
 
-    severe_keywords = (
-        "death",
-        "fraud",
-        "corruption",
-        "tampering",
-        "mafia",
-        "convicted",
-    )
+    non_empty = [t for t in complaint_fields if t]
+    if not non_empty:
+        return 0.0
 
-    for text in complaint_fields:
-        if text:
+    to_predict = []
+    for text in non_empty:
+        if text not in _SEVERITY_CACHE:
             lowered = text.lower()
-            if any(kw in lowered for kw in severe_keywords):
-                prediction = "Severe"
+            if any(kw in lowered for kw in _SEVERE_KEYWORDS):
+                _SEVERITY_CACHE[text] = "Severe"
             else:
-                prediction = classifier.predict([text])[0]
+                to_predict.append(text)
 
-            if prediction == "Severe":
-                severe += 1
-            elif prediction == "Mild":
-                mild += 1
-            elif prediction == "Low":
-                low += 1
+    if to_predict:
+        unique_to_predict = list(dict.fromkeys(to_predict))
+        preds = classifier.predict(unique_to_predict)
+        for txt, pred in zip(unique_to_predict, preds):
+            _SEVERITY_CACHE[txt] = str(pred)
+
+    for text in non_empty:
+        prediction = _SEVERITY_CACHE[text]
+        if prediction == "Severe":
+            severe += 1
+        elif prediction == "Mild":
+            mild += 1
+        elif prediction == "Low":
+            low += 1
 
     severe = min(severe, 5)
     mild = min(mild, 5)

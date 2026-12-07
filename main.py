@@ -1,7 +1,10 @@
 import os
+import threading
+import time
 import traceback
+from contextlib import asynccontextmanager
 from datetime import datetime
-from sqlalchemy import func
+from sqlalchemy import func, text
 
 from scoring_engine import (
     calculate_grv,
@@ -13,15 +16,13 @@ from scoring_engine import (
 )
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from starlette.requests import Request
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from database import SessionLocal, engine, Base
 import models
-
-# ── Ensure all tables exist (including Grievance) ──
-Base.metadata.create_all(bind=engine)
 
 
 def build_display_metrics(fin, otp_score, dly, cov, grv, confidence):
@@ -58,7 +59,213 @@ def build_display_metrics(fin, otp_score, dly, cov, grv, confidence):
                        "desc": "How much verified historical data is available. More data = more reliable score."},
     }
 
-app = FastAPI()
+# ═══════════════════════════════════════════
+#  IN-MEMORY CACHES (bulk-loaded to eliminate N+1 remote DB round-trips)
+# ═══════════════════════════════════════════
+_CACHE_LOCK = threading.Lock()
+_CONTRACTOR_CACHE_TS: float = 0.0
+_CONTRACTOR_BY_ID: dict[str, dict] = {}
+_CONTRACTOR_BY_GSTIN: dict[str, dict] = {}
+_CONTRACTOR_TTL_SEC = 300.0
+
+_STATES_CACHE: tuple[float, list[dict]] | None = None
+_STATES_TTL_SEC = 300.0
+
+_STATS_CACHE: tuple[float, dict] | None = None
+_STATS_TTL_SEC = 15.0
+
+
+def _invalidate_stats_cache() -> None:
+    global _STATS_CACHE
+    with _CACHE_LOCK:
+        _STATS_CACHE = None
+
+
+def _invalidate_all_caches() -> None:
+    global _CONTRACTOR_CACHE_TS, _STATES_CACHE, _STATS_CACHE
+    with _CACHE_LOCK:
+        _CONTRACTOR_CACHE_TS = 0.0
+        _CONTRACTOR_BY_ID.clear()
+        _CONTRACTOR_BY_GSTIN.clear()
+        _STATES_CACHE = None
+        _STATS_CACHE = None
+
+
+def _compute_entry_from_joined_row(master, complaints, delay, financial, cost, otp) -> dict:
+    cid = master.companyid
+    gstin = master.gstin
+    pc = master.projectscompleted
+
+    clist = []
+    if complaints is not None:
+        for i in range(1, 7):
+            txt = getattr(complaints, f"complaint_{i}", None)
+            if txt:
+                clist.append(txt)
+
+    if pc in (None, 0, 1):
+        guna_payload = {"GUNA_Score": "NEW"}
+    else:
+        comp_obj = complaints if complaints is not None else models.ContractorComplaints()
+        dly_obj = delay if delay is not None else models.DelayProjects()
+        fin_obj = financial if financial is not None else models.Financials(
+            companyid=cid,
+            gstin=gstin,
+            projectscompleted=pc,
+        )
+        cost_obj = cost if cost is not None else models.CostOverrun()
+        otp_obj = otp if otp is not None else models.OTPFrequency(
+            companyid=cid,
+            gstin=gstin,
+            projectscompleted=pc or 0,
+            p1_ontime=0,
+            p2_ontime=0,
+            p3_ontime=0,
+            p4_ontime=0,
+            p5_ontime=0,
+        )
+
+        grv = calculate_grv(comp_obj)
+        fin = calculate_fin(fin_obj)
+        if fin == "NEW":
+            guna_payload = {"GUNA_Score": "NEW"}
+        else:
+            otp_score = calculate_otp(otp_obj)
+            dly = calculate_dly(dly_obj)
+            cov = calculate_cov(cost_obj)
+            guna_score = fin + otp_score + dly + cov + grv
+            normalized_score = (guna_score + 100) / 2
+            confidence = calculate_confidence(pc, fin_obj)
+            guna_payload = {
+                "CompanyID": cid,
+                "FIN": round(float(fin), 2),
+                "OTP": round(float(otp_score), 2),
+                "DLY": round(float(dly), 2),
+                "COV": round(float(cov), 2),
+                "GRV": round(float(grv), 2),
+                "GUNA_Score": round(float(guna_score), 2),
+                "Normalized_GUNA_Score": round(float(normalized_score), 2),
+                "Confidence": confidence,
+                "display_metrics": build_display_metrics(fin, otp_score, dly, cov, grv, confidence),
+            }
+
+    return {
+        "companyid": cid,
+        "gstin": gstin,
+        "projectscompleted": pc,
+        "state_code": gstin[:2] if gstin and len(gstin) >= 2 else None,
+        "complaints": clist,
+        "guna_score": guna_payload,
+    }
+
+
+def _ensure_contractor_cache(db: Session) -> tuple[dict[str, dict], dict[str, dict]]:
+    global _CONTRACTOR_CACHE_TS, _CONTRACTOR_BY_ID, _CONTRACTOR_BY_GSTIN
+    now = time.monotonic()
+    if _CONTRACTOR_BY_ID and (now - _CONTRACTOR_CACHE_TS) < _CONTRACTOR_TTL_SEC:
+        return _CONTRACTOR_BY_ID, _CONTRACTOR_BY_GSTIN
+
+    rows = (
+        db.query(
+            models.ContractorMaster,
+            models.ContractorComplaints,
+            models.DelayProjects,
+            models.Financials,
+            models.CostOverrun,
+            models.OTPFrequency,
+        )
+        .outerjoin(
+            models.ContractorComplaints,
+            models.ContractorComplaints.companyid == models.ContractorMaster.companyid,
+        )
+        .outerjoin(
+            models.DelayProjects,
+            models.DelayProjects.companyid == models.ContractorMaster.companyid,
+        )
+        .outerjoin(
+            models.Financials,
+            models.Financials.companyid == models.ContractorMaster.companyid,
+        )
+        .outerjoin(
+            models.CostOverrun,
+            models.CostOverrun.companyid == models.ContractorMaster.companyid,
+        )
+        .outerjoin(
+            models.OTPFrequency,
+            models.OTPFrequency.companyid == models.ContractorMaster.companyid,
+        )
+        .all()
+    )
+
+    by_id: dict[str, dict] = {}
+    by_gstin: dict[str, dict] = {}
+    for master, complaints, delay, financial, cost, otp in rows:
+        entry = _compute_entry_from_joined_row(master, complaints, delay, financial, cost, otp)
+        by_id[entry["companyid"]] = entry
+        if entry["gstin"]:
+            by_gstin[entry["gstin"].strip().upper()] = entry
+
+    with _CACHE_LOCK:
+        _CONTRACTOR_BY_ID = by_id
+        _CONTRACTOR_BY_GSTIN = by_gstin
+        _CONTRACTOR_CACHE_TS = time.monotonic()
+
+    return by_id, by_gstin
+
+
+def _get_contractor_entry(company_id: str, db: Session) -> dict | None:
+    by_id, _ = _ensure_contractor_cache(db)
+    entry = by_id.get(company_id)
+    if entry is not None:
+        return entry
+    # Single-row fallback if added after cache load
+    row = (
+        db.query(
+            models.ContractorMaster,
+            models.ContractorComplaints,
+            models.DelayProjects,
+            models.Financials,
+            models.CostOverrun,
+            models.OTPFrequency,
+        )
+        .outerjoin(models.ContractorComplaints, models.ContractorComplaints.companyid == models.ContractorMaster.companyid)
+        .outerjoin(models.DelayProjects, models.DelayProjects.companyid == models.ContractorMaster.companyid)
+        .outerjoin(models.Financials, models.Financials.companyid == models.ContractorMaster.companyid)
+        .outerjoin(models.CostOverrun, models.CostOverrun.companyid == models.ContractorMaster.companyid)
+        .outerjoin(models.OTPFrequency, models.OTPFrequency.companyid == models.ContractorMaster.companyid)
+        .filter(models.ContractorMaster.companyid == company_id)
+        .first()
+    )
+    if not row:
+        return None
+    entry = _compute_entry_from_joined_row(*row)
+    with _CACHE_LOCK:
+        _CONTRACTOR_BY_ID[entry["companyid"]] = entry
+        if entry["gstin"]:
+            _CONTRACTOR_BY_GSTIN[entry["gstin"].strip().upper()] = entry
+    return entry
+
+
+def _prewarm_on_startup() -> None:
+    try:
+        Base.metadata.create_all(bind=engine)
+        db = SessionLocal()
+        try:
+            _ensure_contractor_cache(db)
+        finally:
+            db.close()
+    except Exception:
+        traceback.print_exc()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_prewarm_on_startup, daemon=True).start()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # ── CORS: explicit production origins + dev. Wildcard "*" is not valid with
 #    allow_credentials=True in browsers; fetch here does not need cookies.
@@ -106,20 +313,44 @@ def get_db():
 # ═══════════════════════════════════════════
 @app.get("/stats/summary")
 def stats_summary(db: Session = Depends(get_db)):
-    return {
-        "contractors": db.query(models.ContractorMaster).count(),
-        "tenders": db.query(models.Tender).count(),
-        "bids": db.query(models.TenderBidder).count(),
+    global _STATS_CACHE
+    now = time.monotonic()
+    if _STATS_CACHE is not None and (now - _STATS_CACHE[0]) < _STATS_TTL_SEC:
+        return _STATS_CACHE[1]
+
+    c_cnt, t_cnt, b_cnt = db.execute(
+        text(
+            "SELECT "
+            "(SELECT COUNT(*) FROM contractor_master), "
+            "(SELECT COUNT(*) FROM tenders), "
+            "(SELECT COUNT(*) FROM tender_bidders)"
+        )
+    ).one()
+    payload = {
+        "contractors": int(c_cnt),
+        "tenders": int(t_cnt),
+        "bids": int(b_cnt),
     }
+    with _CACHE_LOCK:
+        _STATS_CACHE = (time.monotonic(), payload)
+    return payload
 
 
 @app.get("/states")
 def list_states(db: Session = Depends(get_db)):
+    global _STATES_CACHE
+    now = time.monotonic()
+    if _STATES_CACHE is not None and (now - _STATES_CACHE[0]) < _STATES_TTL_SEC:
+        return _STATES_CACHE[1]
+
     rows = db.query(models.State).order_by(models.State.state_no).all()
-    return [
+    payload = [
         {"state_no": str(s.state_no), "state_name": s.state_name}
         for s in rows
     ]
+    with _CACHE_LOCK:
+        _STATES_CACHE = (time.monotonic(), payload)
+    return payload
 
 
 # ═══════════════════════════════════════════
@@ -129,9 +360,14 @@ def list_states(db: Session = Depends(get_db)):
 # ---------- MASTER ----------
 @app.get("/contractor/{company_id}/master")
 def get_master(company_id: str, db: Session = Depends(get_db)):
-    return db.query(models.ContractorMaster)\
-             .filter(models.ContractorMaster.companyid == company_id)\
-             .first()
+    entry = _get_contractor_entry(company_id, db)
+    if not entry:
+        return None
+    return {
+        "companyid": entry["companyid"],
+        "gstin": entry["gstin"],
+        "projectscompleted": entry["projectscompleted"],
+    }
 
 # ---------- COMPLAINTS ----------
 @app.get("/contractor/{company_id}/complaints")
@@ -172,72 +408,10 @@ def get_otp(company_id: str, db: Session = Depends(get_db)):
 @app.get("/contractor/{company_id}/guna_score")
 def get_guna_score(company_id: str, db: Session = Depends(get_db)):
     try:
-        master = db.query(models.ContractorMaster).filter_by(companyid=company_id).first()
-        complaints = db.query(models.ContractorComplaints).filter_by(companyid=company_id).first()
-        delay = db.query(models.DelayProjects).filter_by(companyid=company_id).first()
-        financial = db.query(models.Financials).filter_by(companyid=company_id).first()
-        cost = db.query(models.CostOverrun).filter_by(companyid=company_id).first()
-        otp = db.query(models.OTPFrequency).filter_by(companyid=company_id).first()
-
-        if not master:
+        entry = _get_contractor_entry(company_id, db)
+        if not entry:
             return {"GUNA_Score": "NEW", "error": "Contractor not found"}
-
-        if master.projectscompleted in (None, 0, 1):
-            return {"GUNA_Score": "NEW"}
-
-        # Missing satellite rows (common after partial seed / Supabase) — use empty stubs so
-        # scoring helpers do not raise; formulas unchanged.
-        if complaints is None:
-            complaints = models.ContractorComplaints()
-        if delay is None:
-            delay = models.DelayProjects()
-        if financial is None:
-            financial = models.Financials(
-                companyid=company_id,
-                gstin=master.gstin,
-                projectscompleted=master.projectscompleted,
-            )
-        if cost is None:
-            cost = models.CostOverrun()
-        if otp is None:
-            pc = master.projectscompleted or 0
-            otp = models.OTPFrequency(
-                companyid=company_id,
-                gstin=master.gstin,
-                projectscompleted=pc,
-                p1_ontime=0,
-                p2_ontime=0,
-                p3_ontime=0,
-                p4_ontime=0,
-                p5_ontime=0,
-            )
-
-        grv = calculate_grv(complaints)
-        fin = calculate_fin(financial)
-
-        if fin == "NEW":
-            return {"GUNA_Score": "NEW"}
-
-        otp_score = calculate_otp(otp)
-        dly = calculate_dly(delay)
-        cov = calculate_cov(cost)
-
-        guna_score = fin + otp_score + dly + cov + grv
-        normalized_score = (guna_score + 100) / 2
-        confidence = calculate_confidence(master.projectscompleted, financial)
-
-        return {
-            "CompanyID": company_id,
-            "FIN": round(fin, 2),
-            "OTP": round(otp_score, 2),
-            "DLY": round(dly, 2),
-            "COV": round(cov, 2),
-            "GRV": round(grv, 2),
-            "GUNA_Score": round(guna_score, 2),
-            "Normalized_GUNA_Score": round(normalized_score, 2),
-            "Confidence": confidence,
-            "display_metrics": build_display_metrics(fin, otp_score, dly, cov, grv, confidence)
-        }
+        return entry["guna_score"]
     except Exception as e:
         traceback.print_exc()
         return JSONResponse(
@@ -248,44 +422,45 @@ def get_guna_score(company_id: str, db: Session = Depends(get_db)):
 # ---------- CONTRACTOR SEARCH BY GSTIN ----------
 @app.get("/contractor/by-gstin/{gstin}")
 def contractor_by_gstin(gstin: str, db: Session = Depends(get_db)):
-    contractor = db.query(models.ContractorMaster).filter(
-        models.ContractorMaster.gstin == gstin
-    ).first()
-    if not contractor:
-        raise HTTPException(status_code=404, detail="No contractor found with that GSTIN.")
+    clean = gstin.strip().upper()
+    _, by_gstin = _ensure_contractor_cache(db)
+    entry = by_gstin.get(clean)
 
-    complaints = db.query(models.ContractorComplaints).filter_by(
-        companyid=contractor.companyid
-    ).first()
-    clist = []
-    if complaints:
-        for i in range(1, 7):
-            txt = getattr(complaints, f"complaint_{i}", None)
-            if txt:
-                clist.append(txt)
+    if not entry:
+        contractor = db.query(models.ContractorMaster).filter(
+            models.ContractorMaster.gstin == clean
+        ).first()
+        if not contractor:
+            raise HTTPException(status_code=404, detail="No contractor found with that GSTIN.")
+        entry = _get_contractor_entry(contractor.companyid, db)
 
     return {
-        "companyid": contractor.companyid,
-        "gstin": contractor.gstin,
-        "projectscompleted": contractor.projectscompleted,
-        "state_code": contractor.gstin[:2] if contractor.gstin else None,
-        "complaints": clist,
+        "companyid": entry["companyid"],
+        "gstin": entry["gstin"],
+        "projectscompleted": entry["projectscompleted"],
+        "state_code": entry["state_code"],
+        "complaints": entry["complaints"],
+        "guna_score": entry["guna_score"],
     }
 
 # ---------- CONTRACTOR BIDS ----------
 @app.get("/contractor/{company_id}/bids")
 def contractor_bids(company_id: str, db: Session = Depends(get_db)):
-    bids = db.query(models.TenderBidder).filter_by(companyid=company_id).all()
-    result = []
-    for b in bids:
-        tender = db.query(models.Tender).filter_by(tender_id=b.tender_id).first()
-        result.append({
+    joined = (
+        db.query(models.TenderBidder, models.Tender)
+        .outerjoin(models.Tender, models.Tender.tender_id == models.TenderBidder.tender_id)
+        .filter(models.TenderBidder.companyid == company_id)
+        .all()
+    )
+    return [
+        {
             "tender_id": b.tender_id,
             "bid_value": b.bid_value,
             "description": tender.description if tender else None,
             "state_code": tender.state_code if tender else None,
-        })
-    return result
+        }
+        for b, tender in joined
+    ]
 
 
 # ═══════════════════════════════════════════
@@ -387,6 +562,7 @@ def create_tender(official_id: int, description: str, db: Session = Depends(get_
     db.add(tender)
     db.commit()
     db.refresh(tender)
+    _invalidate_stats_cache()
 
     return {
         "tender_id": tender.tender_id,
@@ -409,23 +585,22 @@ def tender_bidders(tender_id: str, db: Session = Depends(get_db)):
 def evaluate_contractor_for_tender(tender_id: str, company_id: str, db: Session = Depends(get_db)):
 
     tender = db.query(models.Tender).filter_by(tender_id=tender_id).first()
-    contractor = db.query(models.ContractorMaster).filter_by(companyid=company_id).first()
+    entry = _get_contractor_entry(company_id, db)
 
     if not tender:
         return {"error": "Tender not found"}
 
-    if not contractor:
+    if not entry:
         return {"error": "Contractor not found"}
 
-    # Get base guna score
-    base = get_guna_score(company_id, db)
+    base = entry["guna_score"]
 
     if "Normalized_GUNA_Score" not in base:
         return base
 
     raw_score = base["Normalized_GUNA_Score"]
 
-    cg = contractor.gstin or ""
+    cg = entry["gstin"] or ""
     contractor_state = cg[:2] if len(cg) >= 2 else ""
     tender_state = tender.state_code or ""
 
@@ -454,9 +629,9 @@ def submit_bid(tender_id: str, company_id: str, bid_value: float, db: Session = 
         return {"error": "Bid must be greater than zero"}
 
     tender = db.query(models.Tender).filter_by(tender_id=tender_id).first()
-    contractor = db.query(models.ContractorMaster).filter_by(companyid=company_id).first()
+    entry = _get_contractor_entry(company_id, db)
 
-    if not tender or not contractor:
+    if not tender or not entry:
         return {"error": "Invalid tender or contractor"}
 
     # Check for existing bid
@@ -474,6 +649,7 @@ def submit_bid(tender_id: str, company_id: str, bid_value: float, db: Session = 
 
     db.add(bidder)
     db.commit()
+    _invalidate_stats_cache()
 
     return {"message": "Bid submitted successfully"}
 
@@ -486,48 +662,45 @@ import statistics
 @app.get("/tender/{tender_id}/final_table")
 def final_tender_table(tender_id: str, db: Session = Depends(get_db)):
     try:
-        tender = db.query(models.Tender).filter_by(tender_id=tender_id).first()
-        if not tender:
+        # Single OUTER JOIN query fetches both the tender and all its bidders in 1 DB round-trip
+        joined_rows = (
+            db.query(models.Tender, models.TenderBidder)
+            .outerjoin(models.TenderBidder, models.TenderBidder.tender_id == models.Tender.tender_id)
+            .filter(models.Tender.tender_id == tender_id)
+            .all()
+        )
+        if not joined_rows:
             return {"error": "Tender not found"}
 
-        bidders = db.query(models.TenderBidder)\
-                    .filter_by(tender_id=tender_id)\
-                    .all()
+        tender = joined_rows[0][0]
+        bidders = [b for _, b in joined_rows if b is not None]
 
         if len(bidders) == 0:
             return {"error": "No bidders"}
 
+        by_id, _ = _ensure_contractor_cache(db)
         contractors_data = []
 
         # ---- Collect Aggregate Scores ----
         for b in bidders:
-
-            base = get_guna_score(b.companyid, db)
-
-            # Handle JSONResponse returned by error-catching get_guna_score
-            if hasattr(base, 'body'):
+            entry = by_id.get(b.companyid) or _get_contractor_entry(b.companyid, db)
+            if not entry:
                 continue
 
+            base = entry["guna_score"]
             if base.get("GUNA_Score") == "NEW" or "Normalized_GUNA_Score" not in base:
                 continue
 
             tech_score = base["Normalized_GUNA_Score"]
 
-            contractor = db.query(models.ContractorMaster)\
-                           .filter_by(companyid=b.companyid)\
-                           .first()
-
-            if not contractor:
-                continue
-
             # ---- State Bonus ----
-            gstin = contractor.gstin
+            gstin = entry["gstin"]
             if gstin and len(gstin) >= 2 and gstin[:2] == tender.state_code:
                 tech_score += 1
 
             contractors_data.append({
                 "companyid": b.companyid,
-                "gstin": contractor.gstin,
+                "gstin": gstin,
                 "score": tech_score,
                 "confidence": base["Confidence"],
                 "bid": b.bid_value,
@@ -745,5 +918,6 @@ def reset_system(db: Session = Depends(get_db)):
     db.query(models.Official).delete()
 
     db.commit()
+    _invalidate_all_caches()
 
     return {"message": "System reset complete"}
