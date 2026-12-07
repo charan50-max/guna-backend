@@ -2,10 +2,9 @@ import os
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
 
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://postgres.deulcvnfoafrxjuqiqpn:Navimumbai%40400709@aws-1-ap-northeast-1.pooler.supabase.com:6543/postgres?sslmode=require"
-)
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable is required.")
 
 # Render/Supabase sometimes provide "postgres://" or "postgresql://"; SQLAlchemy 2.1+
 # defaults "postgresql://" to psycopg (v3), whereas requirements.txt uses psycopg2-binary.
