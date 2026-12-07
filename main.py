@@ -700,10 +700,23 @@ def list_grievances(db: Session = Depends(get_db)):
 
 @app.post("/grievances")
 def create_grievance(body: GrievanceBody, db: Session = Depends(get_db)):
+    company_id = body.company_id.strip()
+    tender_id = body.tender_id.strip()
+    issue_text = body.issue_text.strip()
+
+    if not company_id or not tender_id or not issue_text:
+        raise HTTPException(status_code=400, detail="All grievance fields are required")
+    if len(company_id) > 64 or len(tender_id) > 64 or len(issue_text) > 2000:
+        raise HTTPException(status_code=400, detail="Grievance input exceeds maximum length")
+
+    combined = f"{company_id} {tender_id} {issue_text}".lower()
+    if any(token in combined for token in ("http://", "https://", ".onion", "www.")):
+        raise HTTPException(status_code=400, detail="URLs are not allowed in grievance submissions")
+
     g = models.Grievance(
-        company_id=body.company_id,
-        tender_id=body.tender_id,
-        issue_text=body.issue_text,
+        company_id=company_id,
+        tender_id=tender_id,
+        issue_text=issue_text,
     )
     db.add(g)
     db.commit()
